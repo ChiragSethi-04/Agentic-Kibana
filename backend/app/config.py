@@ -244,6 +244,11 @@ class RagConfig(BaseModel):
     use_resolved_cases: bool = True
     use_suppression_rules: bool = True
 
+class SimilarityCacheConfig(BaseModel):
+    enabled: bool = False
+    threshold: float = Field(default=0.95, ge=0.0, le=1.0)
+    cooldown_seconds: int = Field(default=3600, ge=60)
+
 
 class TraceConfig(BaseModel):
     """Agent-pipeline trace surfacing (C3-3). ``include_prompts`` lets an operator
@@ -360,6 +365,9 @@ class Preferences(BaseModel):
 
     # --- Cost gate / caps (Section 6.3) ---
     caps: CapsConfig = Field(default_factory=CapsConfig)
+    similarity_cache: SimilarityCacheConfig = Field(
+    default_factory=SimilarityCacheConfig
+)
     suppression_rules: list[SuppressionRule] = Field(default_factory=list)
 
     # --- Automated scans (Surface 3) ---

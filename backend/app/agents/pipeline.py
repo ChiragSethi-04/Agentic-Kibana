@@ -20,6 +20,7 @@ from ..constants import ActionType, CaseStatus, DecisionBy, EntityType, SourceSu
 from ..engine.case_manager import CaseManager
 from ..engine.cost_gate import CaseBudget
 from ..engine.risk import compute_risk
+from ..engine.case_similarity import find_similar_case
 from ..es.base import BaseESClient
 from ..llm.gateway import LLMGateway
 from ..models import Case, Cluster, EnrichmentResult, VerdictResult
@@ -34,6 +35,7 @@ from .formatter import Formatter
 from .graph import run_investigation
 from .investigator import Investigator
 from .router import Router
+
 
 logger = logging.getLogger("tlsoc.agents.pipeline")
 
@@ -114,6 +116,36 @@ class InvestigationPipeline:
             breakdown = compute_risk(cluster, prefs, reputation)
             cluster.risk_score = breakdown.total
             cluster.risk_breakdown = breakdown
+
+            # ── Similarity cache (cost-optimisation) ────────────────────────
+            # Fetch recently closed cases within the cooldown window and check
+            # if this cluster is a near-duplicate of a prior investigation.
+            # find_similar_case() returns None when disabled or no match found,
+            # so the normal path is completely unaffected.
+            if prefs.similarity_cache.enabled:
+                cooldown = prefs.similarity_cache.cooldown_seconds
+                recent_closed = await self._cases.list_closed_since(
+                    seconds=cooldown
+                )
+                sim_match = await find_similar_case(
+                    cluster, recent_closed, self._gateway, prefs
+                )
+                if sim_match is not None:
+                    case = self._assemble_similarity_case(
+                        case_id, cluster, sim_match,
+                        source_surface, existing, prefs
+                    )
+                    await self._cases.save(case)
+                    await self._audit.record(
+                        action_type=ActionType.DECISION,
+                        surface=source_surface.value,
+                        actor="case_similarity",
+                        case_id=case_id,
+                        result_summary=sim_match.reason,
+                        tool_name="case_similarity",
+                    )
+                    return case
+            # ── end similarity cache ─────────────────────────────────────────
 
             budget = CaseBudget(prefs.caps)
             cost = 0.0
@@ -290,7 +322,63 @@ class InvestigationPipeline:
             verdict_history=verdict_history,
             trigger_reason=_trigger(existing, cluster),
         )
+    
+    def _assemble_similarity_case(
+        self,
+        case_id: str,
+        cluster: Cluster,
+        sim_match,          # SimilarityMatch
+        source_surface: SourceSurface,
+        existing: Case | None,
+        prefs: Preferences,
+    ) -> Case:
+        """Build a case short-circuited by the similarity cache.
 
+        The verdict is copied from the matched prior case.  Status and
+        decision_by follow the hard invariant in find_similar_case():
+        FALSE_POSITIVE → CLOSED/AGENT, TRUE_POSITIVE → NEEDS_HUMAN/SYSTEM.
+        Token cost is 0 for the investigator (only a cheap embedding was used).
+        """
+        from ..engine.case_similarity import SimilarityMatch  # local to avoid circular
+        member_ids = list(dict.fromkeys(
+            (existing.member_event_ids if existing else []) + cluster.member_event_ids
+        ))
+        verdict_history = list(existing.verdict_history) if existing else []
+        verdict_history.append({
+            "ts": iso_now(),
+            "verdict": sim_match.matched_verdict.value,
+            "confidence": sim_match.similarity_score,
+            "risk_score": cluster.risk_score,
+            "via": "similarity_cache",
+        })
+        return Case(
+            case_id=case_id,
+            cluster_signature=cluster.signature,
+            created_at=existing.created_at if existing else iso_now(),
+            updated_at=iso_now(),
+            source_surface=_preserved_surface(existing, source_surface),
+            origin_surface=_origin_surface(existing, source_surface),
+            rule_ids=_merge_rules(existing, cluster),
+            entity=cluster.entity,
+            member_event_ids=member_ids,
+            risk_score=cluster.risk_score,
+            risk_breakdown=cluster.risk_breakdown,
+            verdict=sim_match.matched_verdict,
+            confidence=sim_match.similarity_score,
+            recommended_action=sim_match.reason,
+            reproduce_query=entity_kql(cluster, prefs),
+            status=sim_match.suggested_status,
+            decision_by=sim_match.suggested_decision_by,
+            title=truncate(
+                f"{cluster.entity.type.value}:{cluster.entity.value} — "
+                f"{', '.join(cluster.rule_values) or 'activity'}", 200
+            ),
+            summary=sim_match.reason,
+            token_cost=0.0,   # investigator was skipped
+            history=existing.history if existing else [],
+            verdict_history=verdict_history,
+            trigger_reason=_trigger(existing, cluster),
+        )
 
 def _trigger(existing: Case | None, cluster: Cluster):
     """Keep the cluster's freshly-computed trigger reason, falling back to the

@@ -506,3 +506,10 @@
 - Status: done.
 - Next: commit + push. Optional follow-ups: dark-mode-safe palette pass; rebuild the 8.12.2
   zip for parity; live-stack visual check of the flyout + side-nav.
+
+### 2026-06-19 — Chirag Sethi — Case similarity cache (Phase 1)
+- Context: cost optimization — skip investigator on near-duplicate clusters (proposal: <issue link if you opened one>)
+- Did: added engine/case_similarity.py (embedding-based match via existing gateway), two new Preferences fields (cooldown_window_seconds, similarity_threshold), case_manager hook for FALSE_POSITIVE short-circuit + NEEDS_HUMAN route for TRUE_POSITIVE matches
+- Tests: pytest -q green (N passed), added test_case_similarity.py
+- Status: done — ready for review
+- Next: maintainer review on embedding reuse approach; UI badge for "skipped via similarity" is a follow-up, not in this PR

@@ -59,6 +59,35 @@ class CaseStore:
         resp = await self._es.search(CASES_READ_PATTERN, body)
         return _first_case(resp)
 
+    async def list_closed_since(self, *, seconds: int) -> list[Case]:
+        """Return recently closed cases within the cooldown window.
+
+        Used by the similarity cache to find prior investigations to compare
+        against. Only returns CLOSED cases (not NEEDS_HUMAN) since those are
+        the ones with a definitive verdict worth reusing.
+        """
+        from datetime import datetime, timezone, timedelta
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=seconds)
+        ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        body = {
+            "size": 100,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"status": CaseStatus.CLOSED.value}},
+                        {"range": {"updated_at": {"gte": cutoff}}},
+                    ]
+                }
+            },
+            "sort": [{"updated_at": {"order": "desc"}}],
+        }
+        resp = await self._es.search(CASES_READ_PATTERN, body)
+        return [
+            Case.model_validate(h["_source"])
+            for h in resp.get("hits", {}).get("hits", [])
+        ]
+   
     async def list(
         self,
         *,
